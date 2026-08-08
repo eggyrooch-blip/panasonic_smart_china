@@ -10,6 +10,7 @@ from datetime import timedelta
 from homeassistant.components.sensor import SensorEntity, SensorStateClass
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
@@ -61,9 +62,19 @@ async def async_setup_entry(hass, entry, async_add_entities):
             continue
 
         coordinator = PanasonicDeviceCoordinator(
-            hass, client, profile, usr_id, device_id, device_config[CONF_TOKEN]
+            hass,
+            entry.entry_id,
+            client,
+            profile,
+            usr_id,
+            device_id,
+            device_config[CONF_TOKEN],
         )
-        await coordinator.async_config_entry_first_refresh()
+        await coordinator.async_load_cache()
+        if coordinator.data is None:
+            await coordinator.async_config_entry_first_refresh()
+        else:
+            await coordinator.async_refresh()
 
         model = device_config.get(CONF_DEVICE_MODEL) or device_config.get(
             CONF_CONTROLLER_MODEL
@@ -79,7 +90,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
 class PanasonicDeviceCoordinator(DataUpdateCoordinator):
     """每个设备一个协调器，所有传感器共享一次状态拉取。"""
-    def __init__(self, hass, client, profile, usr_id, device_id, token):
+    def __init__(
+        self, hass, entry_id, client, profile, usr_id, device_id, token
+    ):
         super().__init__(
             hass,
             _LOGGER,
@@ -91,15 +104,33 @@ class PanasonicDeviceCoordinator(DataUpdateCoordinator):
         self._usr_id = usr_id
         self._device_id = device_id
         self._token = token
+        self._store = Store(
+            hass, 1, f"{DOMAIN}.device_cache.{entry_id}.{device_id}"
+        )
+
+    async def async_load_cache(self):
+        """Restore the last successful payload after a Home Assistant restart."""
+        cached = await self._store.async_load()
+        if isinstance(cached, dict):
+            self.async_set_updated_data(cached)
 
     async def _async_update_data(self):
         try:
-            return await self._client.get_device_status(
+            data = await self._client.get_device_status(
                 self._profile, self._usr_id, self._device_id, self._token
             )
+            self._store.async_delay_save(lambda: data, 1)
+            return data
         except PanasonicApiAuthError as err:
             raise ConfigEntryAuthFailed("Panasonic Smart China session expired") from err
         except PanasonicApiError as err:
+            if self.data is not None:
+                _LOGGER.warning(
+                    "Keeping cached state for %s after cloud error: %s",
+                    self._device_id,
+                    err,
+                )
+                return self.data
             raise UpdateFailed(f"更新 {self._device_id} 状态失败: {err}") from err
 
 
